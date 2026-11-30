@@ -161,16 +161,16 @@ public class OrderSagaServiceImpl implements OrderSagaService {
                         .build();
             }
             case RELEASING_STOCK -> {
-                var r = product.release(t.reservationId(), t.paymentAttemptId(), true);
+                var r = product.release(t.reservationId(), t.paymentAttemptId(), !t.buyerCanceled());
                 validate(t, r);
                 if (!Set.of("RELEASED", "EXPIRED").contains(r.status())) {
                     throw new RemoteFailure("RELEASE_RESULT_UNKNOWN", false);
                 }
                 yield SagaOutcome.builder()
-                        .state(clock.instant().isBefore(t.expiresAt()) ? FAILED : EXPIRED)
+                        .state(t.buyerCanceled() || clock.instant().isBefore(t.expiresAt()) ? FAILED : EXPIRED)
                         .stock(null)
                         .payment(null)
-                        .failure("PAYMENT_NOT_COMPLETED")
+                        .failure(t.buyerCanceled() ? "BUYER_CANCELED" : "PAYMENT_NOT_COMPLETED")
                         .build();
             }
             default -> throw new IllegalStateException("종료 주문은 Saga 작업으로 실행할 수 없습니다.");

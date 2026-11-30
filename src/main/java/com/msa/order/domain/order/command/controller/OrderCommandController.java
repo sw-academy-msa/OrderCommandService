@@ -73,6 +73,14 @@ public class OrderCommandController {
                 false);
     }
 
+    /** 본인 구매자의 결제 전 취소를 접수하고 재고 반환은 Saga에 맡깁니다. */
+    @PostMapping("/{id}/cancellation")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public ResponseEntity<ApiResponse<CheckoutResponse>> cancel(
+            @AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return response(() -> commands.cancel(UUID.fromString(jwt.getSubject()), id), true);
+    }
+
     @PostMapping("/{id}/payment-attempts")
     @ResponseStatus(HttpStatus.ACCEPTED)
     public ResponseEntity<ApiResponse<CheckoutResponse>> payment(

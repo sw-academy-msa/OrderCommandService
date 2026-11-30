@@ -66,6 +66,7 @@ public class SagaStoreImpl implements SagaStore {
                 .paymentKey(o.paymentKey)
                 .couponIssueId(o.couponIssueId)
                 .couponState(o.couponState)
+                .buyerCanceled("BUYER_CANCELED".equals(o.lastFailureCode))
                 .couponLockAttempts(o.couponLockAttempts)
                 .approvedAt(o.paymentApprovedAt)
                 .build();
@@ -155,7 +156,10 @@ public class SagaStoreImpl implements SagaStore {
         if (o.state == RESERVING && "COUPON_UNAVAILABLE".equals(failure)) {
             o.couponLockAttempts++;
         }
-        o.lastFailureCode = failure;
+        // 취소 의도는 재시도 오류와 달리 재시작 후에도 보존합니다.
+        if (!task.buyerCanceled()) {
+            o.lastFailureCode = failure;
+        }
         o.leaseToken = null;
         o.leaseUntil = null;
         o.nextAttemptAt = clock.instant().plusSeconds(Math.min(60, 1L << Math.min(6, o.attempts)));
