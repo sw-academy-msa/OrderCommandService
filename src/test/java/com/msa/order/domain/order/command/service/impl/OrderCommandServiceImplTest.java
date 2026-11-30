@@ -150,6 +150,126 @@ class OrderCommandServiceImplTest extends OrderDatabaseTestSupport {
         address = UUID.randomUUID();
     }
 
+    /** 다른 서버의 HELD 임대와 배송지 변경, 두 취소를 실제 행 잠금으로 검증합니다. */
+    @Test
+    void cancellationInvalidatesHeldLeaseAndSerializesAddressAndDuplicateRequests() throws Exception {
+        var o = create();
+        tx.executeWithoutResult(st -> orders.lock(o.orderId()).orElseThrow().nextAttemptAt = clock.instant());
+        var stale = sagaStore.claim(o.orderId());
+        assertThat(stale).isNotNull();
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(3)) {
+            var first = pool.submit(() -> { start.await(); writeStore.cancel(buyer, o.orderId()); return true; });
+            var second = pool.submit(() -> { start.await(); writeStore.cancel(buyer, o.orderId()); return true; });
+            var address = pool.submit(() -> {
+                start.await();
+                try { writeStore.address(buyer, o.orderId(), new OrderRequests.Address(UUID.randomUUID(), o.version()), null); }
+                catch (OrderException expected) { /* 취소가 먼저면 배송지 변경을 거절합니다. */ }
+                return true;
+            });
+            start.countDown();
+            assertThat(first.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(second.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(address.get(10, TimeUnit.SECONDS)).isTrue();
+        }
+        sagaStore.complete(stale, new SagaOutcome(EXPIRED, null, null, "STALE"));
+        sagaStore.retry(stale, "STALE");
+        assertThat(queries.buyer(buyer, o.orderId()).state()).isEqualTo(RELEASING_STOCK);
+        saga.recover();
+        assertThat(queries.buyer(buyer, o.orderId()).state()).isEqualTo(FAILED);
+        assertThat(jdbc.queryForObject("select count(*) from orders.order_history where action='BUYER_CANCELLATION_REQUESTED'", Long.class)).isEqualTo(1L);
+    }
+
+    /** 쿠폰 스냅샷과 실패 이벤트 계약 및 HTTP 인증 경계를 유지합니다. */
+    @Test
+    void buyerCancellationEndpointAndLifecycleContract() throws Exception {
+        var r = request();
+        var held = commands.create(buyer, new OrderRequests.Create(r.requestKey(), r.productId(), r.items(), r.addressId(), UUID.randomUUID()), "fixture-buyer-token");
+        mvc.perform(post("/api/v1/orders/{id}/cancellation", held.orderId())).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/v1/orders/{id}/cancellation", held.orderId())
+                .with(jwt().jwt(j -> j.subject(UUID.randomUUID().toString())).authorities(new SimpleGrantedAuthority("ROLE_BUYER"))))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/v1/orders/{id}/cancellation", held.orderId())
+                .with(jwt().jwt(j -> j.subject(buyer.toString())).authorities(new SimpleGrantedAuthority("ROLE_BUYER"))))
+                .andExpect(status().isAccepted()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.state").value("RELEASING_STOCK"));
+        saga.recover();
+        var payload = jdbc.queryForObject("select payload from orders.outbox_events where topic='stockdrop.orders.lifecycle.v1' and payload::jsonb->>'phase'='FAILED'", String.class);
+        assertThat(payload).contains("\"failureCode\":\"BUYER_CANCELED\"", "\"paymentStarted\":false", "\"couponApplied\":true");
+        assertThat(commandCount("APPROVE")).isZero();
+    }
+
+    /** 실제 DB 행 잠금으로 취소와 결제 시작이 한 쪽만 성공하는지 검증합니다. */
+    @Test
+    void cancellationAndPaymentRaceHasSingleWinner() throws Exception {
+        for (int round = 0; round < 12; round++) {
+            var o = create();
+            var start = new CountDownLatch(1);
+            try (var pool = Executors.newFixedThreadPool(2)) {
+                var cancel = pool.submit(() -> {
+                    start.await();
+                    try { writeStore.cancel(buyer, o.orderId()); return true; }
+                    catch (OrderException e) { return false; }
+                });
+                var pay = pool.submit(() -> {
+                    start.await();
+                    try { writeStore.payment(buyer, o.orderId(), payment()); return true; }
+                    catch (OrderException e) { return false; }
+                });
+                start.countDown();
+                assertThat(cancel.get(10, TimeUnit.SECONDS) ^ pay.get(10, TimeUnit.SECONDS)).isTrue();
+            }
+            var saved = orders.findById(o.orderId()).orElseThrow();
+            assertThat(saved.state).isIn(RELEASING_STOCK, STARTING_PAYMENT);
+            if (saved.state == RELEASING_STOCK) {
+                assertThat(saved.paymentAttemptId).isNull();
+                saga.advance(o.orderId());
+                assertThat(commandCount("APPROVE")).isZero();
+            }
+        }
+    }
+
+    /** 접수 이후 응답 유실과 재시작, 중복 완료에도 FAILED 이벤트는 하나만 남습니다. */
+    @Test
+    void cancellationIsAsynchronousIdempotentAndRecoversAfterLeaseLoss() {
+        var o = create();
+        int releases = HTTP.releaseCalls.get();
+        assertThat(commands.cancel(buyer, o.orderId()).state()).isEqualTo(RELEASING_STOCK);
+        assertThat(HTTP.releaseCalls.get()).isEqualTo(releases);
+        commands.cancel(buyer, o.orderId());
+        assertThatThrownBy(() -> commands.payment(buyer, o.orderId(), payment())).isInstanceOf(OrderException.class);
+        assertThatThrownBy(() -> commands.cancel(UUID.randomUUID(), o.orderId())).isInstanceOf(OrderException.class);
+        var stale = sagaStore.claim(o.orderId());
+        sagaStore.retry(stale, "PRODUCT_UNAVAILABLE");
+        assertThat(orders.findById(o.orderId()).orElseThrow().lastFailureCode).isEqualTo("BUYER_CANCELED");
+        clock.set(o.expiresAt().plusSeconds(31));
+        var lost = sagaStore.claim(o.orderId());
+        clock.set(clock.instant().plusSeconds(31));
+        saga.recover();
+        sagaStore.complete(lost, new SagaOutcome(EXPIRED, null, null, "STALE"));
+        assertThat(commands.cancel(buyer, o.orderId()).state()).isEqualTo(FAILED);
+        assertThat(HTTP.releaseCalls.get()).isEqualTo(releases + 1);
+        assertThat(commandCount("APPROVE")).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from orders.outbox_events where payload::jsonb ->> 'phase' = 'FAILED'", Long.class)).isEqualTo(1L);
+        assertThat(orders.findById(o.orderId()).orElseThrow().lastFailureCode).isEqualTo("BUYER_CANCELED");
+    }
+
+    /** 예약 중과 만료 경계, 결제 시작 이후는 취소하지 않습니다. */
+    @Test
+    void cancellationRejectsReservingExpiredAndPaymentStarted() {
+        UUID reserving = writeStore.create(buyer, request(), "hash", null);
+        assertThatThrownBy(() -> commands.cancel(buyer, reserving)).isInstanceOf(OrderException.class);
+        var o = create();
+        writeStore.payment(buyer, o.orderId(), payment());
+        assertThatThrownBy(() -> commands.cancel(buyer, o.orderId())).isInstanceOf(OrderException.class);
+        var expiring = create();
+        clock.set(expiring.expiresAt());
+        var stale = sagaStore.claim(expiring.orderId());
+        assertThatThrownBy(() -> commands.cancel(buyer, expiring.orderId())).isInstanceOf(OrderException.class);
+        sagaStore.complete(stale, new SagaOutcome(EXPIRED, null, null, "PAYMENT_DEADLINE_EXCEEDED"));
+        assertThatThrownBy(() -> commands.cancel(buyer, expiring.orderId())).isInstanceOf(OrderException.class);
+    }
+
     @Test
     void legacyNoCouponRequestHashAndHeldPaymentRemainCompatible() throws Exception {
         var r = request();

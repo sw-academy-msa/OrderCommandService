@@ -21,6 +21,9 @@ public interface OrderWriteStore {
 
     void address(UUID buyer, UUID id, OrderRequests.Address request, ShippingAddress address);
 
+    /** 결제 전 취소를 영속 접수합니다. */
+    void cancel(UUID buyer, UUID id);
+
     void payment(UUID buyer, UUID id, OrderRequests.Payment request);
 
     void shipment(UUID seller, UUID id, OrderRequests.Shipment request);

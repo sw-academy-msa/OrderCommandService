@@ -19,6 +19,9 @@ public interface OrderCommandService {
     CheckoutResponse address(
             UUID buyer, UUID order, OrderRequests.Address request, String accessToken);
 
+    /** 외부 호출 없이 취소 접수 상태를 반환합니다. */
+    CheckoutResponse cancel(UUID buyer, UUID order);
+
     CheckoutResponse payment(UUID buyer, UUID order, OrderRequests.Payment request);
 
     CheckoutResponse shipment(UUID seller, UUID order, OrderRequests.Shipment request);
