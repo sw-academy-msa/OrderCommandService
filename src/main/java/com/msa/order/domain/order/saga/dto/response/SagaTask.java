@@ -24,7 +24,8 @@ public record SagaTask(
         Instant approvedAt,
         UUID couponIssueId,
         String couponState,
-        int couponLockAttempts) {
+        int couponLockAttempts,
+        boolean buyerCanceled) {
     /** 빌더에 담긴 개인정보·결제키·토큰·이벤트 본문을 로그에 노출하지 않습니다. */
     public static class SagaTaskBuilder {
         @Override

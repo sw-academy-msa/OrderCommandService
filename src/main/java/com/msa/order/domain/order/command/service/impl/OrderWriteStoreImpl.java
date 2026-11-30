@@ -131,6 +131,27 @@ public class OrderWriteStoreImpl implements OrderWriteStore {
         journal.changed(o, "ADDRESS_CHANGED", buyer);
     }
 
+    public void cancel(UUID buyer, UUID id) {
+        var o = owned(id, buyer, false);
+        // 응답 유실 및 동시 재요청은 최초 취소 상태를 그대로 반환합니다.
+        if ("BUYER_CANCELED".equals(o.lastFailureCode)
+                && (o.state == RELEASING_STOCK || o.state == FAILED)) {
+            return;
+        }
+        if (o.state != HELD || o.paymentAttemptId != null || o.expiresAt == null
+                || !clock.instant().isBefore(o.expiresAt)) {
+            fail(OrderErrorCode.STATE);
+        }
+        o.state = RELEASING_STOCK;
+        o.lastFailureCode = "BUYER_CANCELED";
+        // 오래된 만료 작업은 임대 토큰과 상태 검증에서 거절됩니다.
+        o.leaseToken = null;
+        o.leaseUntil = null;
+        o.nextAttemptAt = clock.instant();
+        journal.changed(o, "BUYER_CANCELLATION_REQUESTED", buyer);
+        metrics.transition(HELD, RELEASING_STOCK);
+    }
+
     public void payment(UUID buyer, UUID id, OrderRequests.Payment r) {
         var o = owned(id, buyer, false);
         if (o.paymentAttemptId != null) {

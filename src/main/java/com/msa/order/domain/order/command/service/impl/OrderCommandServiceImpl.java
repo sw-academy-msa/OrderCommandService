@@ -66,6 +66,12 @@ public class OrderCommandServiceImpl implements OrderCommandService {
         return queries.buyer(buyer, id);
     }
 
+    public CheckoutResponse cancel(UUID buyer, UUID id) {
+        // 복구 스케줄러가 반환하므로 HTTP에서 상품 서비스를 기다리지 않습니다.
+        store.cancel(buyer, id);
+        return queries.buyer(buyer, id);
+    }
+
     public CheckoutResponse payment(UUID buyer, UUID id, OrderRequests.Payment r) {
         store.payment(buyer, id, r);
         saga.advance(id);
