@@ -76,6 +76,7 @@ class OrderCommandServiceImplTest extends OrderDatabaseTestSupport {
         r.add("order.clients.payment.token", () -> "fixture-payment-token");
     }
 
+    @Autowired com.msa.order.domain.order.client.ProductClient productClient;
     @Autowired OrderCommandService commands;
     @Autowired OrderStatusQueryService queries;
     @Autowired OrderRepository orders;
@@ -199,6 +200,20 @@ class OrderCommandServiceImplTest extends OrderDatabaseTestSupport {
         assertThat(commandCount("APPROVE")).isZero();
     }
 
+    /** 상품 원본이 결제 처리 중이면 불일치한 로컬 취소가 있어도 절대 반환하지 않습니다. */
+    @Test
+    void cancellationCannotReleasePaymentProcessingReservation() {
+        var o = create();
+        var reservation = HTTP.reservations.get(o.orderId());
+        productClient.begin(reservation.id(), UUID.randomUUID());
+        commands.cancel(buyer, o.orderId());
+        saga.recover();
+        assertThat(HTTP.reservations.get(o.orderId()).status()).isEqualTo("PAYMENT_PROCESSING");
+        assertThat(HTTP.releaseCalls.get()).isZero();
+        assertThat(queries.buyer(buyer, o.orderId()).state()).isEqualTo(RELEASING_STOCK);
+        assertThat(orders.findById(o.orderId()).orElseThrow().lastFailureCode).isEqualTo("BUYER_CANCELED");
+    }
+
     /** 실제 DB 행 잠금으로 취소와 결제 시작이 한 쪽만 성공하는지 검증합니다. */
     @Test
     void cancellationAndPaymentRaceHasSingleWinner() throws Exception {
@@ -244,6 +259,8 @@ class OrderCommandServiceImplTest extends OrderDatabaseTestSupport {
         assertThat(orders.findById(o.orderId()).orElseThrow().lastFailureCode).isEqualTo("BUYER_CANCELED");
         clock.set(o.expiresAt().plusSeconds(31));
         var lost = sagaStore.claim(o.orderId());
+        // 상품 반환 직후 서버가 죽어 DB 완료를 기록하지 못한 경우도 같은 예약으로 복구합니다.
+        productClient.release(lost.reservationId(), null, false);
         clock.set(clock.instant().plusSeconds(31));
         saga.recover();
         sagaStore.complete(lost, new SagaOutcome(EXPIRED, null, null, "STALE"));
